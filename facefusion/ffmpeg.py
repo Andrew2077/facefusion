@@ -1,8 +1,9 @@
 import os
+import shutil
 import subprocess
 import tempfile
 from functools import partial
-from typing import List, Optional, cast
+from typing import List, Optional, Tuple, cast
 
 from tqdm import tqdm
 
@@ -67,7 +68,7 @@ def run_ffmpeg(commands : List[Command]) -> subprocess.Popen[bytes]:
 
 def open_ffmpeg(commands : List[Command]) -> subprocess.Popen[bytes]:
 	commands = ffmpeg_builder.run(commands)
-	return subprocess.Popen(commands, stdin = subprocess.PIPE, stdout = subprocess.PIPE)
+	return subprocess.Popen(commands, stdin = subprocess.PIPE, stdout = subprocess.PIPE, stderr = subprocess.PIPE)
 
 
 def log_debug(process : subprocess.Popen[bytes]) -> None:
@@ -107,17 +108,56 @@ def get_available_encoder_set() -> EncoderSet:
 	return available_encoder_set
 
 
+def detect_video_codec(video_path : str) -> Optional[str]:
+	try:
+		ffprobe_path = shutil.which('ffprobe')
+		if not ffprobe_path:
+			return None
+
+		commands = [
+			ffprobe_path,
+			'-v', 'error',
+			'-select_streams', 'v:0',
+			'-show_entries', 'stream=codec_name',
+			'-of', 'default=noprint_wrappers=1:nokey=1',
+			video_path
+		]
+		process = subprocess.Popen(commands, stdout = subprocess.PIPE, stderr = subprocess.PIPE)
+		output, _ = process.communicate()
+
+		if process.returncode == 0:
+			codec = output.decode().strip().lower()
+			return codec if codec else None
+	except Exception:
+		pass
+	return None
+
+
+def is_av1_video(video_path : str) -> bool:
+	codec = detect_video_codec(video_path)
+	return codec == 'av1' if codec else False
+
+
 def extract_frames(target_path : str, temp_video_resolution : Resolution, temp_video_fps : Fps, trim_frame_start : int, trim_frame_end : int) -> bool:
 	extract_frame_total = predict_video_frame_total(target_path, temp_video_fps, trim_frame_start, trim_frame_end)
 	temp_frames_pattern = get_temp_frames_pattern(target_path, '%08d')
-	commands = ffmpeg_builder.chain(
+	
+	# Check if video uses AV1 codec and disable hardware acceleration to avoid errors
+	command_lists = []
+	if is_av1_video(target_path):
+		command_lists.append(ffmpeg_builder.disable_hardware_acceleration())
+		command_lists.append(ffmpeg_builder.set_video_decoder('libdav1d'))
+	
+	command_lists.extend([
 		ffmpeg_builder.set_input(target_path),
 		ffmpeg_builder.set_media_resolution(pack_resolution(temp_video_resolution)),
 		ffmpeg_builder.set_frame_quality(0),
 		ffmpeg_builder.select_frame_range(trim_frame_start, trim_frame_end, temp_video_fps),
 		ffmpeg_builder.prevent_frame_drop(),
 		ffmpeg_builder.set_output(temp_frames_pattern)
-	)
+	])
+	
+	commands = ffmpeg_builder.chain(*command_lists)
 
 	with tqdm(total = extract_frame_total, desc = translator.get('extracting'), unit = 'frame', ascii = ' =', disable = state_manager.get_item('log_level') in [ 'warn', 'error' ]) as progress:
 		process = run_ffmpeg_with_progress(commands, partial(update_progress, progress))
@@ -148,14 +188,21 @@ def finalize_image(target_path : str, output_path : str, output_image_resolution
 
 
 def read_audio_buffer(target_path : str, audio_sample_rate : int, audio_sample_size : int, audio_channel_total : int) -> Optional[AudioBuffer]:
-	commands = ffmpeg_builder.chain(
+	# Check if video uses AV1 codec and disable hardware acceleration to avoid errors
+	command_lists = []
+	if is_av1_video(target_path):
+		command_lists.append(ffmpeg_builder.disable_hardware_acceleration())
+	
+	command_lists.extend([
 		ffmpeg_builder.set_input(target_path),
 		ffmpeg_builder.ignore_video_stream(),
 		ffmpeg_builder.set_audio_sample_rate(audio_sample_rate),
 		ffmpeg_builder.set_audio_sample_size(audio_sample_size),
 		ffmpeg_builder.set_audio_channel_total(audio_channel_total),
 		ffmpeg_builder.cast_stream()
-	)
+	])
+	
+	commands = ffmpeg_builder.chain(*command_lists)
 
 	process = open_ffmpeg(commands)
 	audio_buffer, _ = process.communicate()
@@ -174,7 +221,13 @@ def restore_audio(target_path : str, output_path : str, trim_frame_start : int, 
 	temp_video_duration = detect_video_duration(temp_video_path)
 
 	output_audio_encoder = fix_audio_encoder(temp_video_format, output_audio_encoder)
-	commands = ffmpeg_builder.chain(
+	
+	# Check if source video uses AV1 codec and disable hardware acceleration to avoid errors
+	command_lists = []
+	if is_av1_video(target_path):
+		command_lists.append(ffmpeg_builder.disable_hardware_acceleration())
+	
+	command_lists.extend([
 		ffmpeg_builder.set_input(temp_video_path),
 		ffmpeg_builder.select_media_range(trim_frame_start, trim_frame_end, target_video_fps),
 		ffmpeg_builder.set_input(target_path),
@@ -186,7 +239,9 @@ def restore_audio(target_path : str, output_path : str, trim_frame_start : int, 
 		ffmpeg_builder.select_media_stream('1:a:0'),
 		ffmpeg_builder.set_video_duration(temp_video_duration),
 		ffmpeg_builder.force_output(output_path)
-	)
+	])
+	
+	commands = ffmpeg_builder.chain(*command_lists)
 	return run_ffmpeg(commands).returncode == 0
 
 
@@ -199,7 +254,13 @@ def replace_audio(target_path : str, audio_path : str, output_path : str) -> boo
 	temp_video_duration = detect_video_duration(temp_video_path)
 
 	output_audio_encoder = fix_audio_encoder(temp_video_format, output_audio_encoder)
-	commands = ffmpeg_builder.chain(
+	
+	# Check if source video uses AV1 codec and disable hardware acceleration to avoid errors
+	command_lists = []
+	if is_av1_video(target_path):
+		command_lists.append(ffmpeg_builder.disable_hardware_acceleration())
+	
+	command_lists.extend([
 		ffmpeg_builder.set_input(temp_video_path),
 		ffmpeg_builder.set_input(audio_path),
 		ffmpeg_builder.copy_video_encoder(),
@@ -208,7 +269,9 @@ def replace_audio(target_path : str, audio_path : str, output_path : str) -> boo
 		ffmpeg_builder.set_audio_volume(output_audio_volume),
 		ffmpeg_builder.set_video_duration(temp_video_duration),
 		ffmpeg_builder.force_output(output_path)
-	)
+	])
+	
+	commands = ffmpeg_builder.chain(*command_lists)
 	return run_ffmpeg(commands).returncode == 0
 
 
@@ -277,6 +340,71 @@ def fix_audio_encoder(video_format : VideoFormat, audio_encoder : AudioEncoder) 
 	if video_format == 'webm':
 		return 'libopus'
 	return audio_encoder
+
+
+def detect_video_resolution_ffprobe(video_path : str) -> Optional[Resolution]:
+	"""Get video resolution using ffprobe, avoiding OpenCV for AV1 videos."""
+	try:
+		ffprobe_path = shutil.which('ffprobe')
+		if not ffprobe_path:
+			return None
+
+		commands = [
+			ffprobe_path,
+			'-v', 'error',
+			'-select_streams', 'v:0',
+			'-show_entries', 'stream=width,height',
+			'-of', 'default=noprint_wrappers=1:nokey=1',
+			video_path
+		]
+		process = subprocess.Popen(commands, stdout = subprocess.PIPE, stderr = subprocess.PIPE)
+		output, _ = process.communicate()
+
+		if process.returncode == 0:
+			lines = output.decode().strip().split('\n')
+			if len(lines) >= 2:
+				width = int(lines[0])
+				height = int(lines[1])
+				if width > 0 and height > 0:
+					return (width, height)
+	except Exception:
+		pass
+	return None
+
+
+def read_video_frame_ffmpeg(video_path : str, frame_number : int = 0) -> Optional[Tuple[bytes, Resolution]]:
+	"""Read a single video frame using FFmpeg, useful for AV1 videos that fail with OpenCV.
+	Returns tuple of (frame_data, resolution) or None."""
+	try:
+		video_fps = detect_video_fps(video_path)
+		video_resolution = detect_video_resolution_ffprobe(video_path)
+		if not video_fps or not video_resolution:
+			return None
+		
+		frame_time = frame_number / video_fps if frame_number > 0 else 0.0
+		
+		command_lists = []
+		if is_av1_video(video_path):
+			command_lists.append(ffmpeg_builder.disable_hardware_acceleration())
+			command_lists.append(ffmpeg_builder.set_video_decoder('libdav1d'))
+		
+		command_lists.extend([
+			ffmpeg_builder.set_input(video_path),
+			[ '-ss', str(frame_time) ],
+			[ '-vframes', '1' ],
+			ffmpeg_builder.capture_video(),
+			ffmpeg_builder.cast_stream()
+		])
+		
+		commands = ffmpeg_builder.chain(*command_lists)
+		process = open_ffmpeg(commands)
+		frame_data, _ = process.communicate()
+		
+		if process.returncode == 0 and frame_data:
+			return (frame_data, video_resolution)
+	except Exception:
+		pass
+	return None
 
 
 def fix_video_encoder(video_format : VideoFormat, video_encoder : VideoEncoder) -> VideoEncoder:

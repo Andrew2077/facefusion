@@ -39,6 +39,14 @@ def set_hardware_accelerator(value : str) -> List[Command]:
 	return [ '-hwaccel', value ]
 
 
+def disable_hardware_acceleration() -> List[Command]:
+	return [ '-hwaccel', 'none' ]
+
+
+def set_video_decoder(decoder : str) -> List[Command]:
+	return [ '-c:v', decoder ]
+
+
 def set_progress() -> List[Command]:
 	return [ '-progress' ]
 

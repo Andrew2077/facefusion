@@ -76,7 +76,28 @@ def read_static_video_frame(video_path : str, frame_number : int = 0) -> Optiona
 
 
 def read_video_frame(video_path : str, frame_number : int = 0) -> Optional[VisionFrame]:
+	from facefusion.ffmpeg import is_av1_video, read_video_frame_ffmpeg
+	
 	if is_video(video_path):
+		# For AV1 videos, use FFmpeg to avoid hardware acceleration errors with OpenCV
+		if is_av1_video(video_path):
+			result = read_video_frame_ffmpeg(video_path, frame_number)
+			if result:
+				frame_data, (width, height) = result
+				# Convert raw RGB24 frame data to numpy array
+				# FFmpeg outputs raw RGB24 (3 bytes per pixel)
+				if height > 0 and width > 0:
+					expected_size = height * width * 3
+					if len(frame_data) >= expected_size:
+						frame_array = numpy.frombuffer(frame_data[:expected_size], dtype = numpy.uint8)
+						vision_frame = frame_array.reshape((height, width, 3))
+						# Convert RGB to BGR for OpenCV compatibility
+						vision_frame = cv2.cvtColor(vision_frame, cv2.COLOR_RGB2BGR)
+						return vision_frame
+			# If FFmpeg fails, return None instead of falling back to OpenCV
+			return None
+		
+		# For non-AV1 videos, use OpenCV as before
 		video_capture = get_video_capture(video_path)
 
 		if video_capture and video_capture.isOpened():
@@ -350,6 +371,8 @@ def merge_tile_frames(tile_vision_frames : List[VisionFrame], temp_width : int, 
 
 
 def extract_vision_mask(vision_frame : VisionFrame) -> Mask:
+	if vision_frame is None:
+		return numpy.zeros((1, 1), dtype = numpy.uint8)
 	if vision_frame.ndim == 3 and vision_frame.shape[2] == 4:
 		return vision_frame[:, :, 3]
 	return numpy.full(vision_frame.shape[:2], 255, dtype = numpy.uint8)
